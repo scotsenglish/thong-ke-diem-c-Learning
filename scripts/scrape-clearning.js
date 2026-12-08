@@ -49,7 +49,7 @@ const BRANCHES = [
   { brch_id: 379, brch_name: "Scots English Hải Dương" },
   { brch_id: 385, brch_name: "Scots English Hải Phòng" },
   { brch_id: 386, brch_name: "Scots English Hải Phòng 2" },
-  { brch_id: 353, brch_name: "Scots English Hoàng Đạo Thúy" },
+  { brch_id: 353, brch_name: "Scots English Hoang Ngan" },
   { brch_id: 348, brch_name: "Scots English Hoàng Quốc Việt" },
   { brch_id: 356, brch_name: "Scots English Kim Giang" },
   { brch_id: 357, brch_name: "Scots English Linh Đàm" },
@@ -77,7 +77,9 @@ const BRANCHES = [
   { brch_id: 378, brch_name: "Scots English Vĩnh Phúc 3" },
   { brch_id: 367, brch_name: "Scots English Vinhomes Gardenia" },
   { brch_id: 349, brch_name: "Scots English Vinhomes Smart City" },
-  { brch_id: 375, brch_name: "Scots English Vinhomes Smart City 2" }
+  { brch_id: 375, brch_name: "Scots English Vinhomes Smart City 2" },
+  { brch_id: 389, brch_name: "Scots English Vinhomes Grand Park" },
+  { brch_id: 390, brch_name: "Scots English Thủ Dầu Một" }
 ];
 
 // Chi nhánh -> Vùng. Khi mở chi nhánh mới, thêm 1 dòng vào đây (đúng format
@@ -89,7 +91,7 @@ Vùng 1\tNguyễn Xiển
 Vùng 1\tLinh Đàm
 Vùng 1\tTây Hồ
 Vùng 1\tNguyễn Tuân
-Vùng 1\tHoàng Đạo Thúy
+Vùng 1\tHoang Ngan
 Vùng 1\tHoàng Quốc Việt
 Vùng 1\tTrung Văn
 Vùng 3\tTimes City
@@ -123,7 +125,7 @@ Vùng 7\tĐà Nẵng 2
 Vùng 7\tPhan Văn Trị
 Vùng 8\tCeladon - Tân Phú
 Vùng 8\tPhạm Văn Chiêu
-Vùng 8\tGrand Park
+Vùng 8\tVinhomes Grand Park
 Vùng TL\tVinhomes Gardenia`;
 
 function buildRegionMap() {
@@ -136,38 +138,41 @@ function buildRegionMap() {
 }
 const REGION_MAP = buildRegionMap();
 
+async function readPageResult(page, length, chunkSize = 8_000_000) {
+  const parts = [];
+  for (let start = 0; start < length; start += chunkSize) {
+    parts.push(await page.evaluate(([a, b]) => window.__result.slice(a, b), [start, start + chunkSize]));
+  }
+  return parts.join("");
+}
+
 function postJson(urlStr, bodyObj, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify(bodyObj);
+    const body = bodyObj === null ? null : JSON.stringify(bodyObj);
     const url = new URL(urlStr);
     const req = https.request(
       {
         hostname: url.hostname,
         path: url.pathname + url.search,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(body)
-        }
+        method: body === null ? "GET" : "POST",
+        headers: body === null ? {} : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }
       },
       res => {
-        // Apps Script Web App thường trả 302 chuyển sang URL nội dung thật
-        // (googleusercontent.com) — module https KHÔNG tự theo redirect như
-        // fetch/curl -L, nên nếu không tự bắt thì dữ liệu không bao giờ tới
-        // được doPost() dù log không báo lỗi gì (status vẫn "thành công" 302).
-        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectCount < 5) {
+        // Apps Script chạy doPost() xong mới trả 302; kết quả nằm ở URL đích và
+        // phải lấy bằng GET.
+        if ([301, 302, 303].includes(res.statusCode) && res.headers.location && redirectCount < 5) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, url);
-          resolve(postJson(nextUrl.toString(), bodyObj, redirectCount + 1));
+          resolve(postJson(new URL(res.headers.location, url).toString(), null, redirectCount + 1));
           return;
         }
+        res.setEncoding("utf8");
         let data = "";
         res.on("data", c => (data += c));
         res.on("end", () => resolve({ status: res.statusCode, body: data }));
       }
     );
     req.on("error", reject);
-    req.write(body);
+    if (body !== null) req.write(body);
     req.end();
   });
 }
@@ -247,11 +252,13 @@ async function main() {
       const filesToAdd = ["data/clearning_state.json.gz", ...extraFiles];
       execSync(`git add ${filesToAdd.join(" ")}`, { cwd: repoRoot, stdio: "pipe" });
       const hasChanges = execSync("git diff --cached --name-only", { cwd: repoRoot }).toString().trim().length > 0;
-      if (!hasChanges) return;
+      if (!hasChanges) return true;
       execSync(`git commit -m "${message.replace(/"/g, "'")}"`, { cwd: repoRoot, stdio: "pipe" });
       execSync("git push", { cwd: repoRoot, stdio: "pipe" });
+      return true;
     } catch (err) {
       console.log("[CẢNH BÁO] Commit/push checkpoint thất bại:", String(err?.message ?? err).slice(0, 300));
+      return false;
     }
   }
 
@@ -423,7 +430,8 @@ async function main() {
   // Checkpoint LIÊN TỤC trong lúc cào (không chỉ khi hết giờ hoặc xong hẳn),
   // để job bị GitHub kill đột ngột bất cứ lúc nào cũng không mất tiến độ, và
   // lần chạy sau tiếp tục đúng chỗ thay vì cào lại từ đầu.
-  await context.exposeFunction("__checkpointCL", (snapshot) => {
+  await context.exposeFunction("__checkpointCL", (snapshotJson) => {
+    const snapshot = JSON.parse(snapshotJson);
     saveState({
       status: "in_progress",
       cycleStartedAt,
@@ -444,8 +452,9 @@ async function main() {
 
   let step2;
   try {
-    step2 = await page.evaluate(
-      async ({ BASE, classes, MAX_WEEK, deadline, prevStudentSummary, prevClassSummary, prevDedupKeys, prevRawByClass }) => {
+    const resultLength = await page.evaluate(
+      async ({ BASE, classes, MAX_WEEK, deadline, prevJson }) => {
+        const { prevStudentSummary, prevClassSummary, prevDedupKeys, prevRawByClass } = JSON.parse(prevJson);
         const CONCURRENCY = 6;
         const REQUEST_DELAY_MS = 30;
         const CHECKPOINT_EVERY = 50;
@@ -646,10 +655,10 @@ async function main() {
             console.log(`Đã xử lý ${done}/${classes.length} lớp | Lỗi: ${errors.length}`);
           }
           if (done % CHECKPOINT_EVERY === 0 || done === classes.length) {
-            await window.__checkpointCL({
+            await window.__checkpointCL(JSON.stringify({
               studentSummary, classSummary, dedupKeys: [...dedupKeys], rawByClass,
               done, total: classes.length
-            });
+            }));
           }
         }
 
@@ -660,18 +669,22 @@ async function main() {
           })
         );
 
-        return {
+        // Trả thẳng object cỡ ~100MB làm page.evaluate thất bại: giữ lại dạng
+        // chuỗi trong trang để Node đọc về từng khúc.
+        window.__result = JSON.stringify({
           studentSummary, classSummary, dedupKeys: [...dedupKeys], rawByClass,
           errors, stoppedEarly: index < classes.length, processedIndex: index, totalClasses: classes.length
-        };
+        });
+        return window.__result.length;
       },
-      { BASE, classes: classesForCycle, MAX_WEEK, deadline, prevStudentSummary: studentSummary, prevClassSummary: classSummary, prevDedupKeys: dedupKeysArr, prevRawByClass: rawByClassData }
+      { BASE, classes: classesForCycle, MAX_WEEK, deadline, prevJson: JSON.stringify({ prevStudentSummary: studentSummary, prevClassSummary: classSummary, prevDedupKeys: dedupKeysArr, prevRawByClass: rawByClassData }) }
     );
+    step2 = JSON.parse(await readPageResult(page, resultLength));
   } catch (err) {
     console.log("== Bước cào điểm bị gián đoạn giữa chừng ==");
     console.log("Lý do:", String(err?.message ?? err));
     await browser.close();
-    process.exit(0);
+    process.exit(1);
   }
 
   studentSummary = step2.studentSummary;
@@ -750,17 +763,24 @@ async function main() {
     JSON.stringify({ classRows, studentRows, lastUpdated: new Date().toISOString() })
   );
 
+  let uploaded = false;
   try {
     const res = await postJson(appsScriptUrl, { token: appsScriptToken, classRows, studentRows, rawRows });
     console.log("Kết quả đẩy dữ liệu:", res.status, res.body.slice(0, 300));
+    uploaded = JSON.parse(res.body).ok === true;
   } catch (err) {
     console.log("[LỖI] Không đẩy được dữ liệu lên Apps Script:", String(err?.message ?? err));
-    await browser.close();
-    process.exit(1);
   }
 
   saveState({ status: "done", cycleFinishedAt: new Date().toISOString(), totalClassesInCycle });
-  gitCheckpointCommit("c-Learning: hoàn tất 1 vòng quét, đã đẩy dữ liệu lên Apps Script", ["data/live-data.json"]);
+  const committed = gitCheckpointCommit(
+    uploaded ? "c-Learning: hoàn tất 1 vòng quét, đã đẩy dữ liệu lên Apps Script" : "c-Learning: hoàn tất 1 vòng quét, CHƯA đẩy được lên Apps Script",
+    ["data/live-data.json"]
+  );
+  if (!uploaded || !committed) {
+    await browser.close();
+    process.exit(1);
+  }
 
   await browser.close();
   console.log("== Hoàn tất ==");
