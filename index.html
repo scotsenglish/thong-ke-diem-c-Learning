@@ -229,6 +229,7 @@
       <div class="filter-group"><label>Lớp</label><div class="multiselect" id="ms-class_name"></div></div>
       <div class="filter-group"><label>Lecture</label><div class="multiselect" id="ms-week"></div></div>
       <button class="reset-btn" id="reset-filters">↺ Xoá lọc</button>
+      <button type="button" class="export-btn" id="report-export">📊 Báo cáo Vùng / Chi nhánh / Tháng</button>
       <label class="upload-btn" for="file-upload">📂 Tải file export mới (.xlsx)</label>
       <input type="file" id="file-upload" accept=".xlsx" style="display:none;">
     </div>
@@ -1420,6 +1421,89 @@ class Dashboard{
     XLSX.writeFile(wb, `Chi_tiet_theo_Hoc_vien_${this.todayStamp()}.xlsx`);
   }
 }
+
+// ================= Báo cáo Excel theo Vùng / Chi nhánh / Tháng =================
+function buildMonthlyReport(rows){
+  const TYPES = ['Homework', 'Book Test', 'Lesson Quiz'];
+  const recs = rows.map(r => ({
+    branch: r[0], cls: r[1], ym: r[2], region: REGION_MAP[r[0]] || 'Chưa gán vùng',
+    month: r[2].slice(5) + '/' + r[2].slice(0, 4), v: r.slice(3),
+  }));
+  const group = (list, keyOf) => {
+    const map = new Map();
+    for (const r of list){
+      const key = keyOf(r), id = key.join('|');
+      let g = map.get(id);
+      if (!g) map.set(id, g = { key, branches: new Set(), classes: new Set(), v: new Array(12).fill(0) });
+      g.branches.add(r.branch); g.classes.add(r.cls);
+      r.v.forEach((x, i) => { g.v[i] += x; });
+    }
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], 'vi', { numeric: true })).map(e => e[1]);
+  };
+  const ratio = (a, b) => b ? a / b : null;
+  const wb = XLSX.utils.book_new();
+  const addSheet = (name, head, body) => {
+    const ws = XLSX.utils.aoa_to_sheet([head, ...body]);
+    head.forEach((h, c) => {
+      const z = /%/.test(h) || /%/.test(name) && c >= 2 ? '0.0%' : /Điểm TB/.test(h) ? '0.00' : null;
+      if (!z) return;
+      body.forEach((_, i) => { const cell = ws[XLSX.utils.encode_cell({ r: i + 1, c })]; if (cell && cell.t === 'n') cell.z = z; });
+    });
+    ws['!cols'] = head.map(h => ({ wch: h === 'Chi nhánh' ? 34 : Math.max(h.length + 2, 12) }));
+    ws['!autofilter'] = { ref: ws['!ref'] };
+    XLSX.utils.book_append_sheet(wb, ws, name);
+  };
+  const metricHead = [...TYPES.flatMap(t => [`${t} số lượt`, `${t} đã nhập`, `${t} % nhập`, `${t} Điểm TB`]), '% nhập chung'];
+  const metrics = v => {
+    const out = [];
+    for (let i = 0; i < 12; i += 4) out.push(v[i], v[i+1], ratio(v[i+1], v[i]), ratio(v[i+3], v[i+2]));
+    return [...out, ratio(v[1] + v[5] + v[9], v[0] + v[4] + v[8])];
+  };
+  // Khoá sắp xếp dùng ym (năm-tháng) để tháng đúng thứ tự, khi hiển thị đổi sang MM/YYYY.
+  const label = ym => ym.slice(5) + '/' + ym.slice(0, 4);
+
+  addSheet('Toàn hệ thống theo tháng', ['Tháng', 'Số chi nhánh', 'Số lớp', ...metricHead],
+    group(recs, r => [r.ym]).map(g => [label(g.key[0]), g.branches.size, g.classes.size, ...metrics(g.v)]));
+  addSheet('Vùng theo tháng', ['Tháng', 'Vùng', 'Số chi nhánh', 'Số lớp', ...metricHead],
+    group(recs, r => [r.ym, r.region]).map(g => [label(g.key[0]), g.key[1], g.branches.size, g.classes.size, ...metrics(g.v)]));
+  addSheet('Chi nhánh theo tháng', ['Tháng', 'Vùng', 'Chi nhánh', 'Số lớp', ...metricHead],
+    group(recs, r => [r.ym, r.region, r.branch]).map(g => [label(g.key[0]), g.key[1], g.key[2], g.classes.size, ...metrics(g.v)]));
+
+  // Bảng ngang: mỗi chi nhánh 1 dòng, mỗi tháng 1 cột — dán thẳng vào báo cáo được.
+  const months = [...new Set(recs.map(r => r.ym))].sort();
+  TYPES.forEach((t, ti) => {
+    const body = group(recs, r => [r.region, r.branch]).map(g => {
+      const own = recs.filter(r => r.branch === g.key[1]);
+      return [...g.key, ...months.map(m => {
+        let total = 0, input = 0;
+        own.forEach(r => { if (r.ym === m){ total += r.v[ti*4]; input += r.v[ti*4+1]; } });
+        return ratio(input, total);
+      })];
+    });
+    addSheet(`% ${t} CN x tháng`, ['Vùng', 'Chi nhánh', ...months.map(label)], body);
+  });
+
+  addSheet('Tổng theo vùng', ['Vùng', 'Số chi nhánh', 'Số lớp', ...metricHead],
+    group(recs, r => [r.region]).map(g => [g.key[0], g.branches.size, g.classes.size, ...metrics(g.v)]));
+  addSheet('Tổng theo chi nhánh', ['Vùng', 'Chi nhánh', 'Số lớp', ...metricHead],
+    group(recs, r => [r.region, r.branch]).map(g => [...g.key, g.classes.size, ...metrics(g.v)]));
+  return wb;
+}
+
+document.getElementById('report-export').addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await fetch('data/monthly.json?t=' + Date.now());
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const { rows, lastUpdated } = await res.json();
+    XLSX.writeFile(buildMonthlyReport(rows), `Bao_cao_diem_theo_thang_${lastUpdated.slice(0, 10)}.xlsx`);
+  } catch (err) {
+    alert('Chưa tải được số liệu theo tháng (có thể lần quét mới chưa chạy xong).');
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // ================= Tải dữ liệu real-time từ Google Apps Script =================
 function jsonpFetch(url, timeoutMs = 25000) {

@@ -538,12 +538,21 @@ async function main() {
           }
         }
 
-        function addClassSummary({ branch, program, syllabus, className, lectureNo, evaluation, score, isComplete }) {
+        function addClassSummary({ branch, program, syllabus, className, lectureNo, month, evaluation, score, isComplete }) {
           const label = evalMap[evaluation];
           if (!label) return;
           const key = [branch, program, syllabus, className].join("||");
           if (!classSummary[key]) {
-            classSummary[key] = { Branch: branch, Program: program, Syllabus: syllabus, Class: className, UpToWeek: 0, evaluations: {} };
+            classSummary[key] = { Branch: branch, Program: program, Syllabus: syllabus, Class: className, UpToWeek: 0, evaluations: {}, months: {} };
+          }
+          // Số liệu theo THÁNG của ngày học thật, dùng cho báo cáo theo tháng.
+          if (month && classSummary[key].months) {
+            const byEval = (classSummary[key].months[month] ||= {});
+            const m = (byEval[label] ||= initBucket());
+            m.total++;
+            if (isComplete) m.inputCount++;
+            const n = safeNumber(score);
+            if (n !== null) { m.scoreCount++; m.scoreTotal += n; }
           }
           classSummary[key].UpToWeek = Math.max(classSummary[key].UpToWeek || 0, lectureNo);
           if (!classSummary[key].evaluations[label]) classSummary[key].evaluations[label] = initBucket();
@@ -572,11 +581,16 @@ async function main() {
             // để chỉ giữ lại Lecture đã thực sự diễn ra (Date <= hôm nay).
             const today = new Date();
             const happenedLectures = new Set();
+            const lectureMonth = {};
             for (const r of journalRows) {
               const lectureNo = Number(String(r.Lecture ?? "").match(/\d+/)?.[0]) || 0;
               const m = String(r.Date ?? "").match(/^(\d{4}-\d{2}-\d{2})/);
               const d = m ? new Date(m[1]) : null;
-              if (lectureNo > 0 && d && d <= today) happenedLectures.add(lectureNo);
+              if (lectureNo > 0 && d && d <= today) {
+                happenedLectures.add(lectureNo);
+                const month = m[1].slice(0, 7);
+                if (!lectureMonth[lectureNo] || month < lectureMonth[lectureNo]) lectureMonth[lectureNo] = month;
+              }
             }
 
             const lectures = lectureRows
@@ -639,7 +653,7 @@ async function main() {
                   }
                   if (shouldCount) {
                     addStudentSummary({ branch: job.Branch, program, syllabus: job.Syllabus ?? "", className, studentId, studentName, evaluation, score, isComplete });
-                    addClassSummary({ branch: job.Branch, program, syllabus: job.Syllabus ?? "", className, lectureNo, evaluation, score, isComplete });
+                    addClassSummary({ branch: job.Branch, program, syllabus: job.Syllabus ?? "", className, lectureNo, month: lectureMonth[lectureNo] ?? lectureMonth[lecture.order], evaluation, score, isComplete });
                   }
                 });
               } catch (err) {
@@ -763,6 +777,28 @@ async function main() {
     JSON.stringify({ classRows, studentRows, lastUpdated: new Date().toISOString() })
   );
 
+  // Số liệu theo tháng cho nút "Báo cáo" trên dashboard (không chứa tên học viên).
+  // Mỗi dòng: [chi nhánh, số thứ tự lớp, "YYYY-MM", rồi 4 số (lượt, đã nhập,
+  // số điểm, tổng điểm) cho từng loại Homework / Book Test / Lesson Quiz].
+  // Vòng quét nối tiếp từ checkpoint cũ (chưa có months) thì bỏ qua, tránh số thiếu.
+  const reportFiles = [];
+  const allClasses = Object.values(classSummary);
+  if (allClasses.every(c => c.months)) {
+    const rows = [];
+    allClasses
+      .filter(c => !/itteam|ittest/i.test(c.Class))
+      .forEach((c, i) => {
+        for (const [month, byEval] of Object.entries(c.months)) {
+          rows.push([c.Branch, i, month, ...["Homework", "Book Test", "Lesson Quiz"].flatMap(e => {
+            const b = byEval[e];
+            return b ? [b.total, b.inputCount, b.scoreCount, Math.round(b.scoreTotal * 100) / 100] : [0, 0, 0, 0];
+          })]);
+        }
+      });
+    fs.writeFileSync(path.join(outDir, "monthly.json"), JSON.stringify({ lastUpdated: new Date().toISOString(), rows }));
+    reportFiles.push("data/monthly.json");
+  }
+
   let uploaded = false;
   try {
     const res = await postJson(appsScriptUrl, { token: appsScriptToken, classRows, studentRows, rawRows });
@@ -775,7 +811,7 @@ async function main() {
   saveState({ status: "done", cycleFinishedAt: new Date().toISOString(), totalClassesInCycle });
   const committed = gitCheckpointCommit(
     uploaded ? "c-Learning: hoàn tất 1 vòng quét, đã đẩy dữ liệu lên Apps Script" : "c-Learning: hoàn tất 1 vòng quét, CHƯA đẩy được lên Apps Script",
-    ["data/live-data.json"]
+    ["data/live-data.json", ...reportFiles]
   );
   if (!uploaded || !committed) {
     await browser.close();
